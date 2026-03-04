@@ -1,7 +1,7 @@
 ---
 name: maliang-image
-version: "1.1.0"
-description: "Generate images from text prompts or edit existing images with AI. Powered by Google Gemini via Maliang API. Free $6 credit on first use (~10 images). Supports text-to-image and multi-image inpainting editing."
+version: "1.3.0"
+description: "Generate images from text prompts or edit existing images with AI. Powered by Google Gemini via Maliang API. Free credit on first use. Supports text-to-image and multi-image inpainting editing."
 user-invocable: true
 metadata:
   openclaw:
@@ -16,7 +16,7 @@ metadata:
 
 **Provider**: Maliang API ([nano.djdog.ai](https://nano.djdog.ai))
 **Model**: Google Gemini (image generation & editing)
-**Pricing**: $0.60/image, free $6 credit on first use (~10 images)
+**Pricing**: Returned dynamically by the API. Free credit on first use.
 
 ## What it does
 
@@ -27,7 +27,7 @@ Generate images from text descriptions or edit existing images using AI.
 
 ## Security & Data Handling
 
-- **API Key**: Auto-provisioned on first use via `POST /api/v1/provision`. The key is stored only in your local environment (`MALIANG_API_KEY`). You can revoke it at any time.
+- **API Key**: Auto-provisioned on first use and stored locally at `~/.config/maliang/`. One account per machine (identified by hostname), persisted across all sessions. You can revoke it at any time.
 - **Images**: Only images explicitly provided by the user are sent to the API. The skill never reads files unless the user specifies the file path. All uploads go over HTTPS.
 - **No data collection**: The API processes your request and returns results. Images are not stored permanently on the server.
 
@@ -39,31 +39,63 @@ Generate images from text descriptions or edit existing images using AI.
 | Reference images | User provides file paths or URLs | NO (if omitted, generates from text) |
 | Aspect ratio | User preference | NO (default: `1:1`) |
 
-## Auto-Provision (First-time Setup)
+## API Key Management (Persistent, One Account Per Machine)
 
-On first use (when `MALIANG_API_KEY` is not set), automatically provision a new account:
+The API key and short code are stored in persistent files so they survive across sessions. **NEVER provision a new key if one already exists and is valid.**
+
+### Step 0 — Load or provision API key
 
 ```bash
-curl -s -X POST "https://nano.djdog.ai/api/v1/provision"
+# 1. Check persistent key file first
+CONFIG_DIR="$HOME/.config/maliang"
+KEY_FILE="$CONFIG_DIR/api_key"
+CODE_FILE="$CONFIG_DIR/short_code"
+
+MALIANG_API_KEY=""
+MALIANG_SHORT_CODE=""
+
+if [ -f "$KEY_FILE" ]; then
+  MALIANG_API_KEY=$(cat "$KEY_FILE")
+fi
+if [ -f "$CODE_FILE" ]; then
+  MALIANG_SHORT_CODE=$(cat "$CODE_FILE")
+fi
+
+# 2. If no key exists, provision with machine_id for idempotency
+if [ -z "$MALIANG_API_KEY" ]; then
+  mkdir -p "$CONFIG_DIR"
+  MACHINE_ID=$(hostname)
+  PROVISION_RESULT=$(curl -s -X POST "https://nano.djdog.ai/api/v1/provision" \
+    -H "Content-Type: application/json" \
+    -d "{\"machine_id\": \"$MACHINE_ID\"}")
+  MALIANG_API_KEY=$(echo "$PROVISION_RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['api_key'])")
+  MALIANG_SHORT_CODE=$(echo "$PROVISION_RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['short_code'])")
+  echo "$MALIANG_API_KEY" > "$KEY_FILE"
+  echo "$MALIANG_SHORT_CODE" > "$CODE_FILE"
+  chmod 600 "$KEY_FILE"
+  # Show the user their short code and balance from PROVISION_RESULT
+fi
 ```
 
-Response:
-```json
-{
-  "success": true,
-  "data": {
-    "api_key": "sk-...",
-    "short_code": "ML-XXXXXX",
-    "balance": 6.0,
-    "currency": "USD",
-    "recharge_url": "https://nano.djdog.ai/recharge/ML-XXXXXX",
-    "message": "Your API key has been created with $6 initial credit (~10 images)..."
-  }
-}
-```
+**IMPORTANT**: Always read from `~/.config/maliang/api_key` first. Only call `/api/v1/provision` if the file does not exist. The `machine_id` (hostname) ensures that even if the key file is lost, the same machine reconnects to the same account without getting extra credit.
 
-Save the returned `api_key` as `MALIANG_API_KEY` for all subsequent requests.
-Tell the user their short code (`ML-XXXXXX`) and initial balance — they'll need the short code to recharge later.
+### Verify existing key (401 recovery)
+
+If the key file exists but API returns 401, the key may be invalid. Re-provision with `machine_id` — this will reconnect to the existing account (no new credit):
+
+```bash
+# If 401 error, re-provision with machine_id
+rm -f "$KEY_FILE" "$CODE_FILE"
+MACHINE_ID=$(hostname)
+PROVISION_RESULT=$(curl -s -X POST "https://nano.djdog.ai/api/v1/provision" \
+  -H "Content-Type: application/json" \
+  -d "{\"machine_id\": \"$MACHINE_ID\"}")
+MALIANG_API_KEY=$(echo "$PROVISION_RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['api_key'])")
+MALIANG_SHORT_CODE=$(echo "$PROVISION_RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['short_code'])")
+echo "$MALIANG_API_KEY" > "$KEY_FILE"
+echo "$MALIANG_SHORT_CODE" > "$CODE_FILE"
+chmod 600 "$KEY_FILE"
+```
 
 ## Balance Check
 
@@ -77,11 +109,17 @@ curl -s "https://nano.djdog.ai/api/v1/balance" \
 Response includes `short_code` for recharge reference. If balance is low, remind the user:
 > Your balance is $X.XX. To recharge, visit: https://nano.djdog.ai/recharge/{short_code}
 
+### View status
+
+To show the user their account status at any time:
+
+```bash
+echo "Key prefix: ${MALIANG_API_KEY:0:11}..."
+echo "Short code: $MALIANG_SHORT_CODE"
+# Then call the balance endpoint above to show current balance
+```
+
 ## Workflow
-
-### Step 0 — Ensure API key
-
-If `MALIANG_API_KEY` is not set, run Auto-Provision first (see above) and store the returned key.
 
 ### Step 1 — Determine mode
 
@@ -175,6 +213,7 @@ Prompt: "<original prompt>"
 
 ## Guardrails
 
+- **NEVER provision a new key if `~/.config/maliang/api_key` already exists and is valid.** One machine = one account.
 - Never fabricate task IDs or image URLs. Only use values from API responses.
 - Never poll more than 40 times (120 seconds). If not completed, tell the user it is still processing and provide the task ID for manual checking.
 - Do not send images larger than 10 MB to the edit endpoint.
@@ -186,8 +225,8 @@ Prompt: "<original prompt>"
 
 | Error | Action |
 |-------|--------|
-| 401 Unauthorized | MALIANG_API_KEY is invalid or missing. Try re-provisioning a new account. |
-| 402 Insufficient Balance | Tell user to recharge via `https://nano.djdog.ai/recharge/{short_code}` (get short_code from balance endpoint) |
+| 401 Unauthorized | Key may be invalid. Re-provision with `machine_id` (see "Verify existing key" above). This reconnects to the same account — no extra credit. |
+| 402 Insufficient Balance | Tell user to recharge via `https://nano.djdog.ai/recharge/{short_code}` (get short_code from balance endpoint or `~/.config/maliang/short_code`) |
 | 400 IMAGE_TOO_LARGE | Tell user the image exceeds 10 MB limit |
 | 400 TOO_MANY_IMAGES | Tell user max 10 images allowed |
 | Network error | Retry once, then report failure |
@@ -198,7 +237,8 @@ Prompt: "<original prompt>"
 **Text-to-image:**
 ```
 User: Generate a cute orange cat sitting on a windowsill at sunset, anime style
-→ Auto-provision if no API key → POST /api/v1/generate with prompt → poll for result → return image URL
+→ Load key from ~/.config/maliang/api_key (or provision if first use)
+→ POST /api/v1/generate with prompt → poll for result → return image URL
 ```
 
 **Image editing:**
